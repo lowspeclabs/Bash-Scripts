@@ -1,7 +1,7 @@
 #!/bin/bash
 
-# Docker Installation Script for Debian and Ubuntu
-# This script installs Docker Engine on Debian-based systems.
+# Docker Installation Script for Debian, Ubuntu, and Fedora
+# This script installs Docker Engine on supported Linux systems.
 # It handles OS detection, prerequisite installation, repository setup,
 # Docker installation, and optional user creation.
 
@@ -16,6 +16,7 @@ NC='\033[0m' # No Color
 # Global variables
 DISTRO_ID=""
 DISTRO_CODENAME=""
+PKG_MANAGER="" # apt-get or dnf
 
 # -----------------------------------------------------------------------------
 # Function: check_root
@@ -42,25 +43,35 @@ detect_os() {
         exit 1
     fi
 
-    # Normalize DISTRO_ID for Ubuntu/Debian check
-    if [[ "$DISTRO_ID" != "ubuntu" && "$DISTRO_ID" != "debian" ]]; then
-         # Fallback check for ID_LIKE (e.g., Linux Mint usually has ID_LIKE=ubuntu)
-         if [[ "$ID_LIKE" == *"ubuntu"* ]]; then
-             DISTRO_ID="ubuntu"
-         elif [[ "$ID_LIKE" == *"debian"* ]]; then
-             DISTRO_ID="debian"
-         else
-             echo -e "${RED}Error: Unsupported distribution '$DISTRO_ID'. This script supports Debian and Ubuntu.${NC}"
-             exit 1
-         fi
-    fi
+    # Normalize DISTRO_ID and set PKG_MANAGER
+    case "$DISTRO_ID" in
+        ubuntu|debian)
+            PKG_MANAGER="apt-get"
+            ;;
+        fedora)
+            PKG_MANAGER="dnf"
+            ;;
+        *)
+            # Fallback check for ID_LIKE
+            if [[ "$ID_LIKE" == *"ubuntu"* ]] || [[ "$ID_LIKE" == *"debian"* ]]; then
+                DISTRO_ID="ubuntu" # Treat as Ubuntu-like
+                PKG_MANAGER="apt-get"
+            elif [[ "$ID_LIKE" == *"fedora"* ]]; then
+                 DISTRO_ID="fedora"
+                 PKG_MANAGER="dnf"
+            else
+                echo -e "${RED}Error: Unsupported distribution '$DISTRO_ID'. This script supports Debian, Ubuntu, and Fedora.${NC}"
+                exit 1
+            fi
+            ;;
+    esac
 
-    # If VERSION_CODENAME is empty, we warn. We will try to fix it with lsb_release later if needed.
-    if [[ -z "$DISTRO_CODENAME" ]]; then
+    # If VERSION_CODENAME is empty for Debian/Ubuntu, we warn.
+    if [[ "$PKG_MANAGER" == "apt-get" && -z "$DISTRO_CODENAME" ]]; then
         echo -e "${YELLOW}Warning: VERSION_CODENAME not found in /etc/os-release.${NC}"
     fi
 
-    echo -e "${GREEN}Detected OS: $DISTRO_ID ($DISTRO_CODENAME)${NC}"
+    echo -e "${GREEN}Detected OS: $DISTRO_ID ($DISTRO_CODENAME) - Using $PKG_MANAGER${NC}"
 }
 
 # -----------------------------------------------------------------------------
@@ -69,7 +80,12 @@ detect_os() {
 # -----------------------------------------------------------------------------
 update_system() {
     echo -e "${YELLOW}Updating package index...${NC}"
-    apt-get update
+    if [[ "$PKG_MANAGER" == "apt-get" ]]; then
+        apt-get update
+    elif [[ "$PKG_MANAGER" == "dnf" ]]; then
+        # dnf check-update returns 100 if updates are available, so we ignore exit code
+        dnf check-update || true
+    fi
 }
 
 # -----------------------------------------------------------------------------
@@ -78,46 +94,54 @@ update_system() {
 # -----------------------------------------------------------------------------
 install_prerequisites() {
     echo -e "${YELLOW}Installing prerequisites...${NC}"
-    apt-get install -y \
-        ca-certificates \
-        curl \
-        gnupg \
-        lsb-release
+    if [[ "$PKG_MANAGER" == "apt-get" ]]; then
+        apt-get install -y \
+            ca-certificates \
+            curl \
+            gnupg \
+            lsb-release
 
-    # If DISTRO_CODENAME was missing, try to get it now that lsb-release is installed
-    if [[ -z "$DISTRO_CODENAME" ]]; then
-        DISTRO_CODENAME=$(lsb_release -cs)
-        echo -e "${GREEN}Detected Codename via lsb_release: $DISTRO_CODENAME${NC}"
+        # If DISTRO_CODENAME was missing, try to get it now that lsb-release is installed
+        if [[ -z "$DISTRO_CODENAME" ]]; then
+            DISTRO_CODENAME=$(lsb_release -cs)
+            echo -e "${GREEN}Detected Codename via lsb_release: $DISTRO_CODENAME${NC}"
+        fi
+    elif [[ "$PKG_MANAGER" == "dnf" ]]; then
+        dnf install -y dnf-plugins-core
     fi
 }
 
 # -----------------------------------------------------------------------------
 # Function: setup_docker_repo
-# Description: Adds the Docker GPG key and repository.
+# Description: Adds the Docker repository.
 # -----------------------------------------------------------------------------
 setup_docker_repo() {
     echo -e "${YELLOW}Setting up Docker repository...${NC}"
 
-    # Create directory for apt keyrings
-    install -m 0755 -d /etc/apt/keyrings
+    if [[ "$PKG_MANAGER" == "apt-get" ]]; then
+        # Create directory for apt keyrings
+        install -m 0755 -d /etc/apt/keyrings
 
-    # Determine the correct download URL based on the distro
-    local download_url="https://download.docker.com/linux/$DISTRO_ID"
+        # Determine the correct download URL based on the distro
+        local download_url="https://download.docker.com/linux/$DISTRO_ID"
 
-    # Add Docker's official GPG key
-    # Remove existing key if it exists to avoid conflicts/corruption
-    if [ -f /etc/apt/keyrings/docker.gpg ]; then
-        rm -f /etc/apt/keyrings/docker.gpg
+        # Add Docker's official GPG key
+        if [ -f /etc/apt/keyrings/docker.gpg ]; then
+            rm -f /etc/apt/keyrings/docker.gpg
+        fi
+
+        echo -e "${YELLOW}Downloading GPG key from $download_url/gpg...${NC}"
+        curl -fsSL "$download_url/gpg" | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+        chmod a+r /etc/apt/keyrings/docker.gpg
+
+        # Set up the Docker repository
+        echo \
+          "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] $download_url \
+          $DISTRO_CODENAME stable" | tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+    elif [[ "$PKG_MANAGER" == "dnf" ]]; then
+        dnf config-manager --add-repo https://download.docker.com/linux/fedora/docker-ce.repo
     fi
-
-    echo -e "${YELLOW}Downloading GPG key from $download_url/gpg...${NC}"
-    curl -fsSL "$download_url/gpg" | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-    chmod a+r /etc/apt/keyrings/docker.gpg
-
-    # Set up the Docker repository
-    echo \
-      "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] $download_url \
-      $DISTRO_CODENAME stable" | tee /etc/apt/sources.list.d/docker.list > /dev/null
 
     echo -e "${GREEN}Repository set up successfully.${NC}"
 }
@@ -129,15 +153,25 @@ setup_docker_repo() {
 install_docker_engine() {
     # Update package index again to include the new repo
     echo -e "${YELLOW}Updating package index with Docker repository...${NC}"
-    apt-get update
-
-    echo -e "${YELLOW}Installing Docker Engine...${NC}"
-    apt-get install -y \
-        docker-ce \
-        docker-ce-cli \
-        containerd.io \
-        docker-buildx-plugin \
-        docker-compose-plugin
+    if [[ "$PKG_MANAGER" == "apt-get" ]]; then
+        apt-get update
+        echo -e "${YELLOW}Installing Docker Engine...${NC}"
+        apt-get install -y \
+            docker-ce \
+            docker-ce-cli \
+            containerd.io \
+            docker-buildx-plugin \
+            docker-compose-plugin
+    elif [[ "$PKG_MANAGER" == "dnf" ]]; then
+        # dnf usually updates metadata automatically
+        echo -e "${YELLOW}Installing Docker Engine...${NC}"
+        dnf install -y \
+            docker-ce \
+            docker-ce-cli \
+            containerd.io \
+            docker-buildx-plugin \
+            docker-compose-plugin
+    fi
 
     # Start and enable Docker service
     echo -e "${YELLOW}Starting Docker service...${NC}"
@@ -196,7 +230,11 @@ setup_docker_user() {
                     echo -e "${GREEN}Shell set to /bin/zsh${NC}"
                 else
                     echo -e "${RED}zsh not found. Installing...${NC}"
-                    apt-get install -y zsh
+                    if [[ "$PKG_MANAGER" == "apt-get" ]]; then
+                        apt-get install -y zsh
+                    elif [[ "$PKG_MANAGER" == "dnf" ]]; then
+                        dnf install -y zsh
+                    fi
                     usermod -s /bin/zsh "$username"
                 fi
                 ;;
