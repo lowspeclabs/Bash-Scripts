@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# linux-ad-join-tui-v6.sh
+# linux-ad-join-tui-v7-posix-ssh.sh
 # Join Ubuntu/Debian/RHEL/CentOS/Alma/Arch-like Linux hosts to Microsoft Active Directory.
 # Primary path: realmd + SSSD. Fallback path: adcli + hand-written SSSD config.
+# Supports either SID-derived IDs or AD-provided uidNumber/gidNumber values.
+# Optionally configures OpenSSH for SSSD/PAM password login and Kerberos GSSAPI SSO.
 
 set -Eeuo pipefail
 IFS=$'\n\t'
@@ -23,6 +25,11 @@ PERMIT_ALL=1
 USE_FQDN_NAMES=1
 DYN_DNS=1
 METHOD="realmd" # realmd|adcli|auto
+ID_MAPPING_MODE="sid" # sid=derive IDs from objectSID; ad=read uidNumber/gidNumber
+EXPECT_UID=""
+EXPECT_GID=""
+CONFIGURE_SSH=0
+SSH_PASSWORD_AUTH=1
 CLEANUP_STALE_STATE=0
 NO_CLEANUP_PROMPT=0
 NO_CONTAINER_PROMPT=0
@@ -52,6 +59,8 @@ OS_LIKE=""
 PKG_MANAGER=""
 CHRONY_SERVICE=""
 SSSD_DOMAIN_SECTION=""
+JOIN_METHOD_USED=""
+SSSD_ID_MAPPING_CHANGED=0
 REBOOT_RECOMMENDED=0
 WARNINGS=0
 FAILURES=0
@@ -60,7 +69,7 @@ RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; BLUE=$'\033[34m'; BOLD=$
 
 usage() {
   cat <<USAGE
-${SCRIPT_NAME} - Linux Active Directory join wizard (v6 LXC-aware diagnostics)
+${SCRIPT_NAME} - Linux Active Directory join wizard (v7 POSIX-ID and Kerberos-SSH aware)
 
 Interactive TUI/wizard:
   sudo ./${SCRIPT_NAME}
@@ -90,8 +99,17 @@ Auto mode options:
   --access-group GROUP           Restrict login to this AD group
   --permit-all                   Permit all AD users; default unless --access-group is supplied
   --sudo-group GROUP             Add AD group to sudoers.d; optional and off by default
+  --id-mapping sid|ad            sid: derive IDs from objectSID; ad: use AD uidNumber/gidNumber
+  --ad-posix-ids                 Alias for --id-mapping ad
+  --sid-id-mapping              Alias for --id-mapping sid
+  --expect-uid NUMBER            Require --test-user to resolve to this UID
+  --expect-gid NUMBER            Require --test-user to resolve to this primary GID
   --use-fqdn-names               Require user@domain logins; default behavior
   --short-names                  Allow short-name logins
+  --configure-ssh                Configure OpenSSH for PAM/SSSD and Kerberos GSSAPI
+  --no-configure-ssh             Do not alter OpenSSH configuration; default in auto mode
+  --ssh-password-auth            Enable SSH password auth for initial AD login testing
+  --no-ssh-password-auth         Disable SSH password auth; GSSAPI/public-key remain available
   --no-create-home-dirs          Do not enable PAM/oddjob home-directory creation
   --no-install                   Do not install dependencies
   --method realmd|adcli|auto     Join method; default realmd. auto falls back to adcli
@@ -109,6 +127,10 @@ Auto mode options:
 Notes:
   * DNS must resolve _ldap._tcp.DOMAIN and _kerberos._tcp.DOMAIN SRV records.
   * Kerberos is time-sensitive; keep host time close to domain controller time.
+  * With --id-mapping ad, every Linux-enabled AD user needs uidNumber and gidNumber,
+    and every referenced primary/access/sudo group needs a unique gidNumber.
+  * Changing ID mapping after files exist changes numeric ownership. Plan and migrate ownership first.
+  * Kerberos SSH must use the host FQDN matching host/FQDN@REALM in /etc/krb5.keytab.
   * LXC/systemd containers are supported with warnings, but the join applies only to the container.
   * Passwords are never logged, but --password can still leak via shell history/process listing.
 USAGE
@@ -265,7 +287,7 @@ diag_file() {
 diag_required_commands() {
   local section="COMMANDS" c
   diag_section "$section" "Required command availability"
-  for c in realm adcli sssd sssctl kinit klist getent id dig host resolvectl timedatectl chronyc systemctl journalctl pam-auth-update authselect oddjobd nmcli hostname hostnamectl ip; do
+  for c in realm adcli sssd sssctl kinit klist kvno getent id dig host resolvectl timedatectl chronyc systemctl journalctl pam-auth-update authselect oddjobd nmcli hostname hostnamectl ip ssh sshd visudo; do
     if command_exists "$c"; then
       diag_line "$section" "FOUND: $c -> $(command -v "$c" 2>/dev/null)"
     else
@@ -289,7 +311,8 @@ diag_os_host_network() {
   diag_line "OS_HOST" "COMPUTER_NAME=${COMPUTER_NAME:-unset}"
   diag_line "OS_HOST" "HOSTNAME_TARGET=${HOSTNAME_TARGET:-unchanged}"
   diag_line "OS_HOST" "DNS_SERVERS=${DNS_SERVERS:-current-system-dns-only}"
-  diag_line "OS_HOST" "CONFIGURE_DNS=${CONFIGURE_DNS} CONFIGURE_NTP=${CONFIGURE_NTP} CREATE_HOME_DIRS=${CREATE_HOME_DIRS} USE_FQDN_NAMES=${USE_FQDN_NAMES} PERMIT_ALL=${PERMIT_ALL} METHOD=${METHOD}"
+  diag_line "OS_HOST" "CONFIGURE_DNS=${CONFIGURE_DNS} CONFIGURE_NTP=${CONFIGURE_NTP} CREATE_HOME_DIRS=${CREATE_HOME_DIRS} USE_FQDN_NAMES=${USE_FQDN_NAMES} PERMIT_ALL=${PERMIT_ALL} METHOD=${METHOD} JOIN_METHOD_USED=${JOIN_METHOD_USED:-unset}"
+  diag_line "OS_HOST" "ID_MAPPING_MODE=${ID_MAPPING_MODE} EXPECT_UID=${EXPECT_UID:-unset} EXPECT_GID=${EXPECT_GID:-unset} CONFIGURE_SSH=${CONFIGURE_SSH} SSH_PASSWORD_AUTH=${SSH_PASSWORD_AUTH}"
   diag_cmd_if_exists "OS_HOST" "date -u" date -u
   diag_cmd_if_exists "OS_HOST" "uname -a" uname -a
   diag_cmd_if_exists "OS_HOST" "hostname" hostname
@@ -412,11 +435,40 @@ diag_auth_stack() {
   diag_shell "AUTH_STACK" "PAM mkhomedir references" "grep -RIn 'pam_mkhomedir\|oddjob_mkhomedir' /etc/pam.d 2>/dev/null || true"
   diag_cmd_if_exists "AUTH_STACK" "systemctl status oddjobd" systemctl status oddjobd --no-pager -l
   diag_file "AUTH_STACK" "/etc/sudoers.d/ad-domain-group"
+  if [[ -n "$ACCESS_GROUP" ]]; then
+    diag_cmd "AUTH_STACK" "getent access group $ACCESS_GROUP" getent group "$ACCESS_GROUP"
+  fi
+  if [[ -n "$SUDO_GROUP" ]]; then
+    diag_cmd "AUTH_STACK" "getent sudo group $SUDO_GROUP" getent group "$SUDO_GROUP"
+  fi
   if [[ -n "$TEST_USER" ]]; then
     diag_cmd "AUTH_STACK" "getent passwd $TEST_USER" getent passwd "$TEST_USER"
     diag_cmd "AUTH_STACK" "id $TEST_USER" id "$TEST_USER"
+    diag_cmd_if_exists "AUTH_STACK" "sssctl user-checks $TEST_USER for sshd" sssctl user-checks "$TEST_USER" -s sshd
   else
     diag_line "AUTH_STACK" "SKIP: TEST_USER is empty."
+  fi
+}
+
+diag_ssh() {
+  local fqdn host_principal
+  fqdn="$(hostname -f 2>/dev/null || hostname 2>/dev/null || true)"
+  host_principal="host/${fqdn,,}@${REALM}"
+
+  diag_section "SSH" "OpenSSH, PAM/GSSAPI, and Kerberos host-principal state"
+  diag_line "SSH" "CONFIGURE_SSH=${CONFIGURE_SSH} SSH_PASSWORD_AUTH=${SSH_PASSWORD_AUTH}"
+  diag_line "SSH" "Expected host principal: ${host_principal}"
+  diag_cmd_if_exists "SSH" "sshd syntax check" sshd -t
+  if command_exists sshd; then
+    diag_shell "SSH" "Effective sshd AD/Kerberos settings" \
+      "sshd -T 2>&1 | grep -Ei '^(usepam|passwordauthentication|kbdinteractiveauthentication|gssapiauthentication|gssapicleanupcredentials|authenticationmethods|allowusers|allowgroups|denyusers|denygroups)[[:space:]]' || true"
+  fi
+  diag_cmd_if_exists "SSH" "systemctl status ssh" systemctl status ssh --no-pager -l
+  diag_cmd_if_exists "SSH" "systemctl status sshd" systemctl status sshd --no-pager -l
+  diag_file "SSH" "/etc/ssh/sshd_config"
+  diag_file "SSH" "/etc/ssh/sshd_config.d/20-ad-kerberos.conf"
+  if [[ -r /etc/krb5.keytab ]]; then
+    diag_cmd_if_exists "SSH" "Kerberos keytab with enctypes" klist -kte /etc/krb5.keytab
   fi
 }
 
@@ -442,6 +494,7 @@ diagnostic_dump() {
   diag_realm
   diag_sssd
   diag_auth_stack
+  diag_ssh
   diag_service_journals
   diag_section "CHECKPOINT" "${checkpoint} complete"
 }
@@ -493,8 +546,17 @@ parse_args() {
       --access-group) ACCESS_GROUP="${2:-}"; PERMIT_ALL=0; shift ;;
       --permit-all) PERMIT_ALL=1; ACCESS_GROUP="" ;;
       --sudo-group) SUDO_GROUP="${2:-}"; shift ;;
+      --id-mapping) ID_MAPPING_MODE="${2:-}"; shift ;;
+      --ad-posix-ids) ID_MAPPING_MODE="ad" ;;
+      --sid-id-mapping) ID_MAPPING_MODE="sid" ;;
+      --expect-uid) EXPECT_UID="${2:-}"; shift ;;
+      --expect-gid) EXPECT_GID="${2:-}"; shift ;;
       --use-fqdn-names) USE_FQDN_NAMES=1 ;;
       --short-names) USE_FQDN_NAMES=0 ;;
+      --configure-ssh) CONFIGURE_SSH=1 ;;
+      --no-configure-ssh) CONFIGURE_SSH=0 ;;
+      --ssh-password-auth) SSH_PASSWORD_AUTH=1 ;;
+      --no-ssh-password-auth) SSH_PASSWORD_AUTH=0 ;;
       --no-create-home-dirs) CREATE_HOME_DIRS=0 ;;
       --create-home-dirs) CREATE_HOME_DIRS=1 ;;
       --no-install) INSTALL_DEPS=0 ;;
@@ -515,6 +577,10 @@ parse_args() {
   done
 
   case "$METHOD" in realmd|adcli|auto) ;; *) die "--method must be realmd, adcli, or auto" ;; esac
+  ID_MAPPING_MODE="$(lower "$ID_MAPPING_MODE")"
+  case "$ID_MAPPING_MODE" in sid|ad) ;; *) die "--id-mapping must be sid or ad" ;; esac
+  [[ -z "$EXPECT_UID" || "$EXPECT_UID" =~ ^[0-9]+$ ]] || die "--expect-uid must be a numeric UID"
+  [[ -z "$EXPECT_GID" || "$EXPECT_GID" =~ ^[0-9]+$ ]] || die "--expect-gid must be a numeric GID"
 }
 
 load_password() {
@@ -532,17 +598,31 @@ load_password() {
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
 
+qualify_ad_name() {
+  local name="$1"
+  if (( USE_FQDN_NAMES )) && [[ -n "$name" && "$name" != *"@"* && "$name" != *\\* && -n "$DOMAIN" ]]; then
+    printf '%s@%s' "$name" "$DOMAIN"
+  else
+    printf '%s' "$name"
+  fi
+}
+
 normalize_inputs() {
   DOMAIN="$(lower "${DOMAIN%.}")"
   # AD DNS domains are normally lowercase, but Kerberos realm names are
   # conventionally uppercase and are case-sensitive in many Kerberos flows.
-  # Keep the interactive default human-friendly, then normalize internally.
   [[ -z "$REALM" && -n "$DOMAIN" ]] && REALM="$DOMAIN"
   [[ -n "$REALM" ]] && REALM="$(upper "${REALM%.}")"
+  ID_MAPPING_MODE="$(lower "$ID_MAPPING_MODE")"
   [[ -z "$COMPUTER_NAME" ]] && COMPUTER_NAME="$(hostname -s 2>/dev/null || hostname)"
-  if [[ -z "$TEST_USER" && -n "$JOIN_USER" ]]; then
+
+  if [[ -n "$ACCESS_GROUP" ]]; then ACCESS_GROUP="$(qualify_ad_name "$ACCESS_GROUP")"; fi
+  if [[ -n "$SUDO_GROUP" ]]; then SUDO_GROUP="$(qualify_ad_name "$SUDO_GROUP")"; fi
+  if [[ -n "$TEST_USER" ]]; then
+    TEST_USER="$(qualify_ad_name "$TEST_USER")"
+  elif [[ "$ID_MAPPING_MODE" == "sid" && -n "$JOIN_USER" ]]; then
     if (( USE_FQDN_NAMES )); then
-      TEST_USER="${JOIN_USER}@${DOMAIN}"
+      TEST_USER="$(qualify_ad_name "${JOIN_USER##*\\}")"
     else
       TEST_USER="${JOIN_USER%%@*}"
       TEST_USER="${TEST_USER##*\\}"
@@ -576,7 +656,7 @@ show_banner() {
   cat <<'BANNER'
 ┌──────────────────────────────────────────────────────────┐
 │             Linux Active Directory Join Wizard           │
-│          realmd + SSSD, with adcli fallback              │
+│       realmd + SSSD + POSIX IDs + Kerberos SSH           │
 └──────────────────────────────────────────────────────────┘
 BANNER
 }
@@ -606,8 +686,22 @@ interactive_wizard() {
   fi
   if confirm "Enable automatic home directory creation?" "y"; then CREATE_HOME_DIRS=1; else CREATE_HOME_DIRS=0; fi
   if confirm "Use user@domain login names instead of short names?" "y"; then USE_FQDN_NAMES=1; else USE_FQDN_NAMES=0; fi
+  if confirm "Use uidNumber/gidNumber stored in AD instead of SID-derived IDs?" "n"; then
+    ID_MAPPING_MODE="ad"
+    TEST_USER="$(ask_text "AD user with uidNumber/gidNumber to validate after join" "$TEST_USER")"
+    EXPECT_UID="$(ask_text "Expected UID for test user; blank to only require a numeric AD UID" "$EXPECT_UID")"
+    EXPECT_GID="$(ask_text "Expected primary GID for test user; blank to only require a resolvable AD group GID" "$EXPECT_GID")"
+  else
+    ID_MAPPING_MODE="sid"
+  fi
+  if confirm "Configure OpenSSH for AD login and Kerberos GSSAPI SSO?" "y"; then
+    CONFIGURE_SSH=1
+    if confirm "Enable SSH password authentication for initial AD login testing?" "y"; then SSH_PASSWORD_AUTH=1; else SSH_PASSWORD_AUTH=0; fi
+  else
+    CONFIGURE_SSH=0
+  fi
   if confirm "Create sudoers rule for an AD group?" "y"; then
-    SUDO_GROUP="$(ask_text "AD sudo group" "${SUDO_GROUP:-Adminstrators}")"
+    SUDO_GROUP="$(ask_text "AD sudo group" "${SUDO_GROUP:-Linux-Sudo-Admins}")"
   else
     SUDO_GROUP=""
   fi
@@ -649,15 +743,18 @@ pkg_install() {
   case "$PKG_MANAGER" in
     apt)
       local pkgs=(realmd sssd sssd-tools sssd-ad adcli krb5-user libnss-sss libpam-sss libpam-mkhomedir packagekit samba-common-bin chrony dnsutils)
+      (( CONFIGURE_SSH )) && pkgs+=(openssh-server)
       run_cmd apt-get update
       run_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}"
       ;;
     dnf|yum)
       local pkgs=(realmd sssd sssd-tools adcli samba-common-tools krb5-workstation oddjob oddjob-mkhomedir chrony bind-utils)
+      (( CONFIGURE_SSH )) && pkgs+=(openssh-server)
       run_cmd "$PKG_MANAGER" install -y "${pkgs[@]}"
       ;;
     pacman)
       local pkgs=(sssd adcli samba krb5 bind chrony openldap cyrus-sasl-gssapi)
+      (( CONFIGURE_SSH )) && pkgs+=(openssh)
       run_cmd pacman -Sy --noconfirm --needed "${pkgs[@]}"
       if ! command_exists realm; then
         warn "realmd is usually not in Arch official repositories. Using adcli fallback unless you install realmd from AUR."
@@ -668,11 +765,14 @@ pkg_install() {
 }
 
 check_required_commands() {
-  local base=(sssd adcli kinit getent systemctl)
+  local base=(sssd sssctl adcli kinit klist getent systemctl)
   local missing=()
   for c in "${base[@]}"; do command_exists "$c" || missing+=("$c"); done
   if [[ "$METHOD" == "realmd" || "$METHOD" == "auto" ]]; then
     command_exists realm || missing+=(realm)
+  fi
+  if (( CONFIGURE_SSH )); then
+    command_exists sshd || missing+=(sshd)
   fi
   if ((${#missing[@]})); then
     fail "Missing commands after package install: ${missing[*]}"
@@ -1155,6 +1255,15 @@ preflight() {
   [[ -n "$JOIN_USER" ]] || fail "Join user is empty."
   [[ -n "$JOIN_PASSWORD" || $DRY_RUN -eq 1 ]] || fail "Join password is empty. Use --password-env/--password-file/--password-stdin or interactive mode."
 
+  if [[ "$ID_MAPPING_MODE" == "ad" ]]; then
+    [[ -n "$TEST_USER" ]] || fail "--id-mapping ad requires --test-user so uidNumber/gidNumber can be validated after the join."
+    warn "AD POSIX ID mode selected: users need uidNumber+gidNumber and referenced groups need unique gidNumber values."
+    warn "Do not switch ID mapping on a host with existing AD-owned files without planning numeric ownership migration."
+  fi
+  if [[ -n "$EXPECT_UID" || -n "$EXPECT_GID" ]]; then
+    [[ -n "$TEST_USER" ]] || fail "--expect-uid/--expect-gid require --test-user."
+  fi
+
   if command_exists realm && realm list 2>/dev/null | grep -qi "domain-name: *${DOMAIN}"; then
     warn "System already appears joined to $DOMAIN according to realm list. Use --force to attempt again."
   fi
@@ -1206,29 +1315,104 @@ set_ini_option() {
   fi
 }
 
+remove_ini_option() {
+  local file="$1" section="$2" key="$3" tmp
+  [[ -f "$file" ]] || return 0
+  tmp="$(mktemp)"
+  awk -v sec="$section" -v key="$key" '
+    BEGIN { insec=0 }
+    $0 ~ /^\[/ { insec=($0 == "[" sec "]") }
+    insec && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" { next }
+    { print }
+  ' "$file" > "$tmp"
+  if (( DRY_RUN )); then
+    info "Would remove [$section] $key from $file"
+    rm -f "$tmp"
+  else
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
+  fi
+}
+
+get_ini_option() {
+  local file="$1" section="$2" key="$3"
+  awk -v sec="$section" -v key="$key" '
+    BEGIN { insec=0 }
+    $0 ~ /^\[/ { insec=($0 == "[" sec "]") }
+    insec && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+      sub(/^[^=]*=[[:space:]]*/, "", $0)
+      gsub(/[[:space:]]+$/, "", $0)
+      print $0
+      exit
+    }
+  ' "$file" 2>/dev/null
+}
+
+sssd_ldap_mapping_value() {
+  if [[ "$ID_MAPPING_MODE" == "ad" ]]; then
+    printf 'False'
+  else
+    printf 'True'
+  fi
+}
+
 configure_sssd_options() {
   [[ -f /etc/sssd/sssd.conf ]] || { warn "/etc/sssd/sssd.conf missing; cannot tune SSSD options."; return 0; }
   backup_file /etc/sssd/sssd.conf
   find_sssd_domain_section || { warn "Could not find [domain/...] in sssd.conf; skipping option tuning."; return 0; }
 
   local fqdn_val="False" home="/home/%u" dyn="True"
+  local desired_mapping old_mapping normalized_old
   (( USE_FQDN_NAMES )) && { fqdn_val="True"; home="/home/%d/%u"; }
   (( DYN_DNS == 0 )) && dyn="False"
+
+  desired_mapping="$(sssd_ldap_mapping_value)"
+  old_mapping="$(get_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" ldap_id_mapping || true)"
+  normalized_old="${old_mapping:-True}"
+  if [[ "${normalized_old,,}" != "${desired_mapping,,}" ]]; then
+    SSSD_ID_MAPPING_CHANGED=1
+    warn "SSSD ID mapping mode is changing from ${normalized_old} to ${desired_mapping}; cached identities must be cleared."
+  fi
 
   set_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" cache_credentials True
   set_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" use_fully_qualified_names "$fqdn_val"
   set_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" fallback_homedir "$home"
   set_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" default_shell /bin/bash
   set_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" dyndns_update "$dyn"
+  set_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" ldap_id_mapping "$desired_mapping"
 
-  if [[ -n "$ACCESS_GROUP" && "$METHOD" == "adcli" ]]; then
+  if [[ -n "$ACCESS_GROUP" && "$JOIN_METHOD_USED" == "adcli" ]]; then
     set_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" access_provider simple
     set_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" simple_allow_groups "$ACCESS_GROUP"
+  elif [[ "$JOIN_METHOD_USED" == "adcli" ]]; then
+    set_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" access_provider permit
+    remove_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" simple_allow_groups
+    remove_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" simple_allow_users
   else
+    # realmd will apply its own permit/deny policy after this function.
     set_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" access_provider ad
+    remove_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" simple_allow_groups
+    remove_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" simple_allow_users
   fi
 
-  if (( DRY_RUN == 0 )); then chmod 0600 /etc/sssd/sssd.conf; fi
+  if (( DRY_RUN == 0 )); then
+    chown root:root /etc/sssd/sssd.conf
+    chmod 0600 /etc/sssd/sssd.conf
+  fi
+}
+
+clear_sssd_identity_cache_if_needed() {
+  (( SSSD_ID_MAPPING_CHANGED )) || return 0
+
+  warn "Clearing SSSD identity caches because ldap_id_mapping changed."
+  warn "Cached offline AD credentials will be removed. Keep a local root session open."
+  if (( DRY_RUN )); then
+    info "Would stop SSSD and clear /var/lib/sss/db/* and /var/lib/sss/mc/*"
+    return 0
+  fi
+
+  systemctl stop sssd 2>/dev/null || true
+  rm -f /var/lib/sss/db/* /var/lib/sss/mc/* 2>/dev/null || true
 }
 
 ensure_nsswitch_has_sss() {
@@ -1308,15 +1492,17 @@ KRB5
 
 write_sssd_conf_for_adcli() {
   backup_file /etc/sssd/sssd.conf
-  local fqdn_val="False" home="/home/%u" dyn="True" access_provider="ad" simple_group=""
+  local fqdn_val="False" home="/home/%u" dyn="True" access_provider="permit" simple_group=""
+  local ldap_mapping
   (( USE_FQDN_NAMES )) && { fqdn_val="True"; home="/home/%d/%u"; }
   (( DYN_DNS == 0 )) && dyn="False"
+  ldap_mapping="$(sssd_ldap_mapping_value)"
   if [[ -n "$ACCESS_GROUP" ]]; then
     access_provider="simple"
     simple_group="simple_allow_groups = ${ACCESS_GROUP}"
   fi
   if (( DRY_RUN )); then
-    info "Would write /etc/sssd/sssd.conf for $DOMAIN"
+    info "Would write /etc/sssd/sssd.conf for $DOMAIN with ldap_id_mapping = $ldap_mapping"
     return 0
   fi
   mkdir -p /etc/sssd
@@ -1335,16 +1521,16 @@ chpass_provider = ad
 access_provider = ${access_provider}
 cache_credentials = True
 krb5_store_password_if_offline = True
-ldap_id_mapping = True
+ldap_id_mapping = ${ldap_mapping}
 use_fully_qualified_names = ${fqdn_val}
 fallback_homedir = ${home}
 default_shell = /bin/bash
 dyndns_update = ${dyn}
 ${simple_group}
 SSSD
+  chown root:root /etc/sssd/sssd.conf
   chmod 0600 /etc/sssd/sssd.conf
 }
-
 join_with_realmd() {
   local cmd=(realm join -v --user="$JOIN_USER" --membership-software=adcli --client-software=sssd)
   [[ -n "$COMPUTER_OU" ]] && cmd+=(--computer-ou="$COMPUTER_OU")
@@ -1375,34 +1561,260 @@ join_with_adcli() {
 }
 
 configure_realm_access() {
-  if command_exists realm && realm list >/dev/null 2>&1; then
+  if (( DRY_RUN )); then
+    info "Would configure login access policy: ${ACCESS_GROUP:-permit all}"
+    return 0
+  fi
+
+  if [[ "$JOIN_METHOD_USED" == "realmd" ]] && command_exists realm && realm list 2>/dev/null | grep -qi "domain-name: *${DOMAIN}"; then
     if [[ -n "$ACCESS_GROUP" && $PERMIT_ALL -eq 0 ]]; then
       run_cmd realm deny --all || warn "realm deny --all failed."
-      run_cmd realm permit --groups "$ACCESS_GROUP" || warn "realm permit --groups failed; check group name and realm version."
+      run_cmd realm permit --groups "$ACCESS_GROUP" || warn "realm permit --groups failed; verify the exact group name."
       ok "Configured realmd access restriction for group: $ACCESS_GROUP"
     elif (( PERMIT_ALL )); then
       run_cmd realm permit --all || warn "realm permit --all failed; realmd may already allow logins."
     fi
   elif [[ -n "$ACCESS_GROUP" ]]; then
-    warn "realmd unavailable; group restriction was applied only through SSSD if adcli path wrote sssd.conf."
+    find_sssd_domain_section || { fail "Cannot enforce access group because the SSSD domain section was not found."; return 1; }
+    set_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" access_provider simple
+    set_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" simple_allow_groups "$ACCESS_GROUP"
+    ok "Configured SSSD simple access restriction for group: $ACCESS_GROUP"
   fi
+}
+
+group_gid() {
+  local group="$1" entry
+  entry="$(getent group "$group" 2>/dev/null || true)"
+  [[ -n "$entry" ]] || return 1
+  printf '%s' "$entry" | awk -F: '{print $3}'
+}
+
+validate_group_resolution() {
+  local label="$1" group="$2" entry gid
+  [[ -n "$group" ]] || return 0
+  entry="$(getent group "$group" 2>/dev/null || true)"
+  if [[ -z "$entry" ]]; then
+    if [[ "$ID_MAPPING_MODE" == "ad" ]]; then
+      fail "$label group '$group' does not resolve. Verify that the AD group has a unique gidNumber."
+    else
+      fail "$label group '$group' does not resolve through SSSD."
+    fi
+    return 1
+  fi
+
+  gid="$(printf '%s' "$entry" | awk -F: '{print $3}')"
+  if [[ ! "$gid" =~ ^[0-9]+$ ]]; then
+    fail "$label group '$group' returned a nonnumeric GID: $gid"
+    return 1
+  fi
+  ok "$label group resolves: $group (gid=$gid)"
+  return 0
+}
+
+validate_identity_and_access() {
+  local passwd_entry uid gid resolved_name primary_group uid_owner numeric_groups access_gid
+  local validation_failed=0
+
+  if (( DRY_RUN )); then
+    info "Would validate test user, UID/GID mapping, AD groups, and PAM sshd access."
+    return 0
+  fi
+
+  if [[ -n "$ACCESS_GROUP" ]]; then
+    validate_group_resolution "Access" "$ACCESS_GROUP" || validation_failed=1
+  fi
+  if [[ -n "$SUDO_GROUP" ]]; then
+    validate_group_resolution "Sudo" "$SUDO_GROUP" || validation_failed=1
+  fi
+
+  if [[ -z "$TEST_USER" ]]; then
+    warn "No --test-user was supplied; skipping UID/GID and PAM account validation."
+    (( validation_failed == 0 )) || return 1
+    return 0
+  fi
+
+  passwd_entry="$(getent passwd "$TEST_USER" 2>/dev/null || true)"
+  if [[ -z "$passwd_entry" ]]; then
+    if [[ "$ID_MAPPING_MODE" == "ad" ]]; then
+      fail "Test user '$TEST_USER' does not resolve with ldap_id_mapping=False. Verify uidNumber, gidNumber, and replication."
+    else
+      fail "Test user '$TEST_USER' does not resolve through SSSD."
+    fi
+    return 1
+  fi
+
+  IFS=: read -r resolved_name _ uid gid _ _ _ <<<"$passwd_entry"
+  ok "Test user resolves: $resolved_name uid=$uid gid=$gid"
+
+  [[ "$uid" =~ ^[0-9]+$ ]] || { fail "Resolved UID is not numeric: $uid"; validation_failed=1; }
+  [[ "$gid" =~ ^[0-9]+$ ]] || { fail "Resolved primary GID is not numeric: $gid"; validation_failed=1; }
+
+  if [[ -n "$EXPECT_UID" && "$uid" != "$EXPECT_UID" ]]; then
+    fail "UID mismatch for $TEST_USER: expected $EXPECT_UID, received $uid"
+    validation_failed=1
+  elif [[ -n "$EXPECT_UID" ]]; then
+    ok "UID matches expected AD uidNumber: $EXPECT_UID"
+  fi
+
+  if [[ -n "$EXPECT_GID" && "$gid" != "$EXPECT_GID" ]]; then
+    fail "Primary GID mismatch for $TEST_USER: expected $EXPECT_GID, received $gid"
+    validation_failed=1
+  elif [[ -n "$EXPECT_GID" ]]; then
+    ok "Primary GID matches expected AD gidNumber: $EXPECT_GID"
+  fi
+
+  primary_group="$(getent group "$gid" 2>/dev/null || true)"
+  if [[ -z "$primary_group" ]]; then
+    if [[ "$ID_MAPPING_MODE" == "ad" ]]; then
+      fail "Primary GID $gid does not resolve to a group. The user's gidNumber must match an AD group's gidNumber."
+    else
+      fail "Primary GID $gid does not resolve to a group."
+    fi
+    validation_failed=1
+  else
+    ok "Primary GID resolves: $primary_group"
+  fi
+
+  uid_owner="$(getent passwd "$uid" 2>/dev/null | awk -F: 'NR==1 {print $1}')"
+  if [[ -n "$uid_owner" && "$uid_owner" != "$resolved_name" ]]; then
+    fail "UID collision: $uid is also returned for '$uid_owner'"
+    validation_failed=1
+  fi
+
+  id "$TEST_USER" 2>&1 | tee -a "$LOG_FILE" >&2 || {
+    fail "id lookup failed for $TEST_USER"
+    validation_failed=1
+  }
+
+  if [[ -n "$ACCESS_GROUP" ]]; then
+    access_gid="$(group_gid "$ACCESS_GROUP" || true)"
+    numeric_groups="$(id -G "$TEST_USER" 2>/dev/null || true)"
+    if [[ -z "$access_gid" || " $numeric_groups " != *" $access_gid "* ]]; then
+      fail "$TEST_USER is not reported as a member of access group $ACCESS_GROUP"
+      validation_failed=1
+    else
+      ok "$TEST_USER is a member of access group $ACCESS_GROUP"
+    fi
+  fi
+
+  if command_exists sssctl; then
+    if sssctl user-checks "$TEST_USER" -s sshd 2>&1 | tee -a "$LOG_FILE" >&2; then
+      ok "PAM/SSSD account authorization permits $TEST_USER for sshd."
+    else
+      fail "PAM/SSSD account authorization denied $TEST_USER for sshd. Check the exact permitted group name and membership."
+      validation_failed=1
+    fi
+  fi
+
+  (( validation_failed == 0 )) || {
+    (( FORCE )) && { warn "Identity/access validation failed but --force is set."; return 0; }
+    die "Identity/access validation failed. Review uidNumber/gidNumber, group membership, realm policy, and $LOG_FILE."
+  }
+}
+
+sudoers_quote() {
+  local value
+  value="$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  printf '"%s"' "$value"
 }
 
 configure_sudoers() {
   [[ -n "$SUDO_GROUP" ]] || return 0
-  local f="/etc/sudoers.d/ad-domain-group"
-  backup_file "$f"
-  local group_escaped="${SUDO_GROUP// /\\ }"
   if (( DRY_RUN )); then
-    info "Would create sudoers rule for group: $SUDO_GROUP"
+    info "Would validate and create sudoers rule for group: $SUDO_GROUP"
     return 0
   fi
-  printf '%%%s ALL=(ALL) ALL\n' "$group_escaped" > "$f"
+
+  validate_group_resolution "Sudo" "$SUDO_GROUP" || {
+    (( FORCE )) || die "Refusing to create sudoers rule for unresolved group: $SUDO_GROUP"
+  }
+
+  local f="/etc/sudoers.d/ad-domain-group" quoted_group
+  backup_file "$f"
+  quoted_group="$(sudoers_quote "%${SUDO_GROUP}")"
+
+  printf '%s ALL=(ALL:ALL) ALL\n' "$quoted_group" > "$f"
+  chown root:root "$f"
   chmod 0440 "$f"
   if command_exists visudo; then
     visudo -cf "$f" || { rm -f "$f"; die "sudoers syntax failed for $f; removed it."; }
   fi
   ok "Created sudoers rule: $f"
+}
+
+ensure_sshd_dropin_include() {
+  local main="/etc/ssh/sshd_config" tmp
+  [[ -f "$main" ]] || die "$main does not exist."
+  if grep -Eiq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' "$main"; then
+    return 0
+  fi
+
+  backup_file "$main"
+  if (( DRY_RUN )); then
+    info "Would prepend Include /etc/ssh/sshd_config.d/*.conf to $main"
+    return 0
+  fi
+
+  tmp="$(mktemp)"
+  {
+    printf 'Include /etc/ssh/sshd_config.d/*.conf\n'
+    cat "$main"
+  } > "$tmp"
+  cat "$tmp" > "$main"
+  rm -f "$tmp"
+}
+
+ssh_service_name() {
+  if systemctl list-unit-files ssh.service --no-legend 2>/dev/null | grep -q '^ssh\.service'; then
+    printf 'ssh'
+  else
+    printf 'sshd'
+  fi
+}
+
+configure_ssh_server() {
+  (( CONFIGURE_SSH )) || { info "OpenSSH configuration skipped. Use --configure-ssh to enable it."; return 0; }
+
+  local dropin="/etc/ssh/sshd_config.d/20-ad-kerberos.conf"
+  local password_value="yes" service
+  (( SSH_PASSWORD_AUTH )) || password_value="no"
+
+  if (( DRY_RUN )); then
+    info "Would install/configure OpenSSH and write $dropin with PAM, GSSAPI, and PasswordAuthentication=$password_value"
+    return 0
+  fi
+
+  command_exists sshd || die "sshd is not installed. Install openssh-server or rerun without --no-install."
+  mkdir -p /etc/ssh/sshd_config.d
+  ensure_sshd_dropin_include
+  backup_file "$dropin"
+
+  cat > "$dropin" <<SSHCONF
+# Managed by ${SCRIPT_NAME}
+UsePAM yes
+GSSAPIAuthentication yes
+GSSAPICleanupCredentials yes
+GSSAPIStrictAcceptorCheck yes
+PasswordAuthentication ${password_value}
+SSHCONF
+  chown root:root "$dropin"
+  chmod 0600 "$dropin"
+
+  sshd -t || die "sshd configuration validation failed after writing $dropin"
+  service="$(ssh_service_name)"
+  run_cmd systemctl enable --now "$service" || die "Could not enable/start ${service}.service"
+  run_cmd systemctl restart "$service" || die "Could not restart ${service}.service"
+
+  if sshd -T 2>/dev/null | grep -Fqx 'gssapiauthentication yes'; then
+    ok "OpenSSH GSSAPI authentication is enabled."
+  else
+    fail "Effective sshd configuration does not show gssapiauthentication yes."
+  fi
+  if sshd -T 2>/dev/null | grep -Fqx 'usepam yes'; then
+    ok "OpenSSH PAM processing is enabled."
+  else
+    fail "Effective sshd configuration does not show usepam yes."
+  fi
 }
 
 restart_services() {
@@ -1423,55 +1835,118 @@ join_failure_die() {
 join_domain() {
   if command_exists realm && realm list 2>/dev/null | grep -qi "domain-name: *${DOMAIN}" && (( FORCE == 0 )); then
     warn "Already joined to $DOMAIN; skipping join. Use --force to attempt another join."
-    return 0
-  fi
-
-  case "$METHOD" in
-    realmd)
-      join_with_realmd || join_failure_die "join-failed-realmd" "realmd join failed."
-      ;;
-    adcli)
-      join_with_adcli || join_failure_die "join-failed-adcli" "adcli join failed."
-      ;;
-    auto)
-      if command_exists realm; then
-        if ! join_with_realmd; then
-          warn "realmd join failed; writing diagnostics, then trying adcli fallback."
-          diagnostic_dump "join-failed-realmd-before-adcli-fallback"
-          join_with_adcli || join_failure_die "join-failed-auto-adcli" "Both realmd and adcli joins failed."
+    JOIN_METHOD_USED="realmd"
+  else
+    case "$METHOD" in
+      realmd)
+        join_with_realmd || join_failure_die "join-failed-realmd" "realmd join failed."
+        JOIN_METHOD_USED="realmd"
+        ;;
+      adcli)
+        join_with_adcli || join_failure_die "join-failed-adcli" "adcli join failed."
+        JOIN_METHOD_USED="adcli"
+        ;;
+      auto)
+        if command_exists realm; then
+          if join_with_realmd; then
+            JOIN_METHOD_USED="realmd"
+          else
+            warn "realmd join failed; writing diagnostics, then trying adcli fallback."
+            diagnostic_dump "join-failed-realmd-before-adcli-fallback"
+            join_with_adcli || join_failure_die "join-failed-auto-adcli" "Both realmd and adcli joins failed."
+            JOIN_METHOD_USED="adcli"
+          fi
+        else
+          join_with_adcli || join_failure_die "join-failed-auto-adcli" "adcli join failed."
+          JOIN_METHOD_USED="adcli"
         fi
-      else
-        join_with_adcli || join_failure_die "join-failed-auto-adcli" "adcli join failed."
-      fi
-      ;;
-  esac
+        ;;
+    esac
+  fi
 
   configure_sssd_options
   configure_auth_stack
   configure_realm_access
-  configure_sudoers
+  clear_sssd_identity_cache_if_needed
   restart_services
+  validate_identity_and_access
+  configure_sudoers
+  configure_ssh_server
 }
-
 verify_join() {
-  info "Verification: realm/adcli/SSSD/user lookup"
-  if command_exists realm; then
-    realm list 2>&1 | tee -a "$LOG_FILE" >&2 || warn "realm list failed."
+  local fqdn host_principal mapping_value realm_output
+  info "Verification: realm/adcli/SSSD/PAM/OpenSSH/Kerberos"
+  if (( DRY_RUN )); then
+    info "Dry run: post-join verification commands are skipped."
+    return 0
   fi
+
+  if command_exists realm; then
+    realm_output="$(realm list 2>&1 || true)"
+    printf '%s
+' "$realm_output" | tee -a "$LOG_FILE" >&2
+    [[ -n "$realm_output" ]] || warn "realm list returned no joined realm."
+    if [[ -n "$ACCESS_GROUP" && "$JOIN_METHOD_USED" == "realmd" ]]; then
+      if grep -Fqi "$ACCESS_GROUP" <<<"$realm_output"; then
+        ok "realmd policy lists the expected access group: $ACCESS_GROUP"
+      else
+        fail "realmd policy does not list the expected access group: $ACCESS_GROUP"
+      fi
+    fi
+  fi
+
   if command_exists adcli; then
     adcli info "$DOMAIN" 2>&1 | sed 's/^/[adcli] /' | tee -a "$LOG_FILE" >&2 || warn "adcli info failed."
+    if adcli testjoin 2>&1 | tee -a "$LOG_FILE" >&2; then
+      ok "adcli testjoin validated the machine account."
+    else
+      fail "adcli testjoin failed; the machine password/keytab may be stale."
+    fi
   fi
+
   if command_exists sssctl; then
     sssctl domain-list 2>&1 | sed 's/^/[sssctl] /' | tee -a "$LOG_FILE" >&2 || true
+    sssctl domain-status "$DOMAIN" 2>&1 | sed 's/^/[sssctl] /' | tee -a "$LOG_FILE" >&2 || warn "sssctl domain-status failed."
     sssctl config-check 2>&1 | sed 's/^/[sssctl] /' | tee -a "$LOG_FILE" >&2 || warn "sssctl config-check found issues."
   fi
-  if [[ -n "$TEST_USER" ]]; then
-    info "Testing identity lookup for: $TEST_USER"
-    getent passwd "$TEST_USER" 2>&1 | tee -a "$LOG_FILE" >&2 || warn "getent passwd failed for $TEST_USER. Try user@${DOMAIN}, DOMAIN\\user, or verify group/access policy."
-    id "$TEST_USER" 2>&1 | tee -a "$LOG_FILE" >&2 || warn "id lookup failed for $TEST_USER."
+
+  if find_sssd_domain_section; then
+    mapping_value="$(get_ini_option /etc/sssd/sssd.conf "$SSSD_DOMAIN_SECTION" ldap_id_mapping || true)"
+    info "Effective configured ldap_id_mapping: ${mapping_value:-default-True}"
+    if [[ "$ID_MAPPING_MODE" == "ad" && "${mapping_value,,}" != "false" ]]; then
+      fail "AD uidNumber/gidNumber mode was requested, but ldap_id_mapping is not False."
+    elif [[ "$ID_MAPPING_MODE" == "sid" && -n "$mapping_value" && "${mapping_value,,}" != "true" ]]; then
+      fail "SID-derived ID mode was requested, but ldap_id_mapping is not True."
+    else
+      ok "SSSD ID-mapping configuration matches requested mode: $ID_MAPPING_MODE"
+    fi
+  fi
+
+  validate_identity_and_access
+
+  fqdn="$(hostname -f 2>/dev/null || hostname 2>/dev/null || true)"
+  host_principal="host/${fqdn,,}@${REALM}"
+  if [[ -r /etc/krb5.keytab ]] && command_exists klist; then
+    if klist -kte /etc/krb5.keytab 2>&1 | tee -a "$LOG_FILE" >&2 | grep -Fqi "$host_principal"; then
+      ok "Keytab contains the SSH Kerberos host principal: $host_principal"
+    else
+      fail "Keytab does not contain the expected host principal: $host_principal"
+    fi
+  else
+    fail "/etc/krb5.keytab is missing or klist is unavailable."
+  fi
+
+  if (( CONFIGURE_SSH )); then
+    sshd -t || fail "sshd configuration syntax check failed."
+    sshd -T 2>&1 | grep -Ei \
+      '^(usepam|passwordauthentication|gssapiauthentication|gssapicleanupcredentials|authenticationmethods)[[:space:]]' |
+      tee -a "$LOG_FILE" >&2 || true
+    sshd -T 2>/dev/null | grep -Fqx 'gssapiauthentication yes' ||
+      fail "Effective sshd configuration does not enable GSSAPIAuthentication."
+    sshd -T 2>/dev/null | grep -Fqx 'usepam yes' ||
+      fail "Effective sshd configuration does not enable UsePAM."
   fi
 }
-
 reboot_status() {
   if [[ -f /var/run/reboot-required ]]; then
     warn "OS reports reboot required: /var/run/reboot-required"
@@ -1502,35 +1977,74 @@ reboot_status() {
 }
 
 summary() {
+  local fqdn host_principal password_state
+  fqdn="$(hostname -f 2>/dev/null || hostname 2>/dev/null || true)"
+  host_principal="host/${fqdn,,}@${REALM}"
+  password_state="disabled"
+  (( SSH_PASSWORD_AUTH )) && password_state="enabled"
+
   cat <<SUMMARY | tee -a "$LOG_FILE" >&2
 
 ${BOLD}Summary${RESET}
-  Domain:             ${DOMAIN}
-  Realm:              ${REALM}
-  Method:             ${METHOD}
-  Runtime:            ${VIRT_TYPE:-unknown} (container=${IS_CONTAINER}, lxc=${IS_LXC})
-  Computer name:      ${COMPUTER_NAME}
-  Hostname target:    ${HOSTNAME_TARGET:-unchanged}
-  DNS configured:     ${CONFIGURE_DNS}
-  Home dirs enabled:  ${CREATE_HOME_DIRS}
-  FQDN login names:   ${USE_FQDN_NAMES}
-  Access group:       ${ACCESS_GROUP:-permit-all or default realm policy}
-  Cleanup auto:       ${CLEANUP_STALE_STATE}
-  Log:                ${LOG_FILE}
-  Backups:            ${BACKUP_DIR}
+  Domain:               ${DOMAIN}
+  Realm:                ${REALM}
+  Requested method:     ${METHOD}
+  Join method used:     ${JOIN_METHOD_USED:-unknown}
+  Runtime:              ${VIRT_TYPE:-unknown} (container=${IS_CONTAINER}, lxc=${IS_LXC})
+  Computer name:        ${COMPUTER_NAME}
+  Hostname/FQDN:        ${fqdn}
+  DNS configured:       ${CONFIGURE_DNS}
+  Home dirs enabled:    ${CREATE_HOME_DIRS}
+  FQDN login names:     ${USE_FQDN_NAMES}
+  ID mapping mode:      ${ID_MAPPING_MODE}
+  Expected UID/GID:     ${EXPECT_UID:-not specified}/${EXPECT_GID:-not specified}
+  Access group:         ${ACCESS_GROUP:-permit-all or default realm policy}
+  Sudo group:           ${SUDO_GROUP:-not configured}
+  SSH configured:       ${CONFIGURE_SSH}
+  SSH password auth:    ${password_state}
+  Kerberos SSH SPN:     ${host_principal}
+  Cleanup auto:         ${CLEANUP_STALE_STATE}
+  Log:                  ${LOG_FILE}
+  Backups:              ${BACKUP_DIR}
+
+Important ID-mapping rule:
+  sid mode -> SSSD derives UID/GID values from AD objectSID.
+  ad mode  -> SSSD uses AD uidNumber/gidNumber; users without those values will not resolve.
+  In ad mode, a user's gidNumber must match a group object's gidNumber.
+
+Server checks:
+  realm list
+  adcli testjoin
+  sssctl config-check
+  sssctl domain-status '${DOMAIN}'
+  getent passwd '${TEST_USER:-user@domain}'
+  id '${TEST_USER:-user@domain}'
+  getent group '${ACCESS_GROUP:-group@domain}'
+  sssctl user-checks '${TEST_USER:-user@domain}' -s sshd
+  klist -kte /etc/krb5.keytab
+  sshd -T | grep -Ei '^(usepam|passwordauthentication|gssapiauthentication|authenticationmethods) '
+
+Password-login test from another client:
+  ssh -o GSSAPIAuthentication=no -o PubkeyAuthentication=no \
+      -o PreferredAuthentications=password \
+      -l '${TEST_USER:-user@domain}' '${fqdn}'
+
+Kerberos/GSSAPI test from a client with a valid AD ticket:
+  klist
+  kvno '${host_principal}'
+  ssh -vvv -o GSSAPIAuthentication=yes \
+      -o PreferredAuthentications=gssapi-with-mic \
+      -l '${TEST_USER:-user@domain}' '${fqdn}'
+
+Windows client note:
+  Run the SSH command from the intended AD user's Windows session, use the FQDN,
+  and verify 'ssh -G ${fqdn}' shows gssapiauthentication yes. Missing id_rsa files
+  are not a Kerberos failure; the client must actually attempt gssapi-with-mic.
 
 Diagnostic log sections:
-  grep -E '(\\[ERROR\\]|\\[CLEANUP\\]|\\[DIAG\\]\\[(LXC_ENV|DNS|TIME_SYNC|KERBEROS|KERBEROS_PROBE|REALM|SSSD|AUTH_STACK|JOURNAL|CLEANUP)\\])' '${LOG_FILE}'
-
-Useful checks:
-  realm list
-  sssctl config-check
-  getent passwd '${TEST_USER:-user@domain}'
-  ssh '${TEST_USER:-user@domain}@$(hostname -f 2>/dev/null || hostname)'
-  grep -E '\[DIAG\]\[(LXC_ENV|TIME_SYNC|DNS|KERBEROS_PROBE|REALM|SSSD|JOURNAL)\]' ${LOG_FILE}
+  grep -E '(\[ERROR\]|\[CLEANUP\]|\[DIAG\]\[(LXC_ENV|DNS|TIME_SYNC|KERBEROS|KERBEROS_PROBE|REALM|SSSD|AUTH_STACK|SSH|JOURNAL|CLEANUP)\])' '${LOG_FILE}'
 SUMMARY
 }
-
 main() {
   parse_args "$@"
   load_password
