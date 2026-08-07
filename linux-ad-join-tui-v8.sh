@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# linux-ad-join-tui-v7-posix-ssh.sh
+# linux-ad-join-tui-v8-nav-review.sh
 # Join Ubuntu/Debian/RHEL/CentOS/Alma/Arch-like Linux hosts to Microsoft Active Directory.
 # Primary path: realmd + SSSD. Fallback path: adcli + hand-written SSSD config.
 # Supports either SID-derived IDs or AD-provided uidNumber/gidNumber values.
@@ -25,7 +25,7 @@ PERMIT_ALL=1
 USE_FQDN_NAMES=1
 DYN_DNS=1
 METHOD="realmd" # realmd|adcli|auto
-ID_MAPPING_MODE="sid" # sid=derive IDs from objectSID; ad=read uidNumber/gidNumber
+ID_MAPPING_MODE="ad" # sid=derive IDs from objectSID; ad=read uidNumber/gidNumber
 EXPECT_UID=""
 EXPECT_GID=""
 CONFIGURE_SSH=0
@@ -69,7 +69,7 @@ RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; BLUE=$'\033[34m'; BOLD=$
 
 usage() {
   cat <<USAGE
-${SCRIPT_NAME} - Linux Active Directory join wizard (v7 POSIX-ID and Kerberos-SSH aware)
+${SCRIPT_NAME} - Linux Active Directory join wizard (v8 navigation/review + POSIX-ID + Kerberos-SSH)
 
 Interactive TUI/wizard:
   sudo ./${SCRIPT_NAME}
@@ -630,25 +630,126 @@ normalize_inputs() {
   fi
 }
 
-ask_text() {
-  local prompt="$1" default="${2-}" var
-  read -r -p "$prompt [$default]: " var || true
-  printf '%s' "${var:-$default}"
+NAV_BACK_TOKEN="__ADJOIN_NAV_BACK__"
+NAV_QUIT_TOKEN="__ADJOIN_NAV_QUIT__"
+WIZARD_DNS_DECIDED=0
+WIZARD_SSH_DECIDED=0
+WIZARD_SUDO_DECIDED=0
+WIZARD_STTY_ORIG=""
+
+wizard_navigation_enable() {
+  # Ctrl+Q is normally swallowed by terminal XON/XOFF flow control. Disable IXON
+  # only while this wizard is active, then restore the original terminal state.
+  if [[ -t 0 ]]; then
+    WIZARD_STTY_ORIG="$(stty -g 2>/dev/null || true)"
+    stty -ixon 2>/dev/null || true
+  fi
+
+  # readline macros clear the current input, insert an internal navigation token,
+  # and submit it immediately. `read -e` below enables readline for each prompt.
+  bind '"\C-b":"\C-u__ADJOIN_NAV_BACK__\C-m"' 2>/dev/null || true
+  bind '"\C-q":"\C-u__ADJOIN_NAV_QUIT__\C-m"' 2>/dev/null || true
 }
 
-ask_secret() {
-  local prompt="$1" var
-  read -r -s -p "$prompt: " var || true
+wizard_navigation_restore() {
+  if [[ -n "$WIZARD_STTY_ORIG" && -t 0 ]]; then
+    stty "$WIZARD_STTY_ORIG" 2>/dev/null || true
+    WIZARD_STTY_ORIG=""
+  fi
+}
+
+wizard_nav_hint() {
+  printf '%s%s%s\n' "$BOLD" "Ctrl+B: previous section   |   Ctrl+Q: quit" "$RESET"
+}
+
+ask_text_nav() {
+  local prompt="$1" default="${2-}" var lower_var
+  read -e -r -p "$prompt [$default]: " var || true
+  lower_var="${var,,}"
+  case "$var" in
+    "$NAV_BACK_TOKEN") printf '%s' "$NAV_BACK_TOKEN" ;;
+    "$NAV_QUIT_TOKEN") printf '%s' "$NAV_QUIT_TOKEN" ;;
+    *)
+      case "$lower_var" in
+        b|back|:b|:back) printf '%s' "$NAV_BACK_TOKEN" ;;
+        q|quit|exit|:q|:quit) printf '%s' "$NAV_QUIT_TOKEN" ;;
+        '') printf '%s' "$default" ;;
+        *) printf '%s' "$var" ;;
+      esac
+      ;;
+  esac
+}
+
+ask_secret_nav() {
+  local prompt="$1" var lower_var suffix=""
+  [[ -n "$JOIN_PASSWORD" ]] && suffix="; Enter keeps the current password"
+  read -e -r -s -p "$prompt${suffix}: " var || true
   printf '\n' >&2
-  printf '%s' "$var"
+  lower_var="${var,,}"
+  case "$var" in
+    "$NAV_BACK_TOKEN") printf '%s' "$NAV_BACK_TOKEN" ;;
+    "$NAV_QUIT_TOKEN") printf '%s' "$NAV_QUIT_TOKEN" ;;
+    *)
+      case "$lower_var" in
+        b|back|:b|:back) printf '%s' "$NAV_BACK_TOKEN" ;;
+        q|quit|exit|:q|:quit) printf '%s' "$NAV_QUIT_TOKEN" ;;
+        '') printf '%s' "$JOIN_PASSWORD" ;;
+        *) printf '%s' "$var" ;;
+      esac
+      ;;
+  esac
 }
 
-confirm() {
-  local prompt="$1" default="${2:-n}" ans suffix
+confirm_nav() {
+  local prompt="$1" default="${2:-n}" ans suffix lower_ans
   if [[ "$default" =~ ^[Yy]$ ]]; then suffix="Y/n"; else suffix="y/N"; fi
-  read -r -p "$prompt [$suffix]: " ans || true
-  ans="${ans:-$default}"
-  [[ "$ans" =~ ^[Yy]$ ]]
+  while true; do
+    read -e -r -p "$prompt [$suffix]: " ans || true
+    case "$ans" in
+      "$NAV_BACK_TOKEN") printf '%s' "$NAV_BACK_TOKEN"; return 0 ;;
+      "$NAV_QUIT_TOKEN") printf '%s' "$NAV_QUIT_TOKEN"; return 0 ;;
+    esac
+    ans="${ans:-$default}"
+    lower_ans="${ans,,}"
+    case "$lower_ans" in
+      y|yes) printf '1'; return 0 ;;
+      n|no) printf '0'; return 0 ;;
+      b|back|:b|:back) printf '%s' "$NAV_BACK_TOKEN"; return 0 ;;
+      q|quit|exit|:q|:quit) printf '%s' "$NAV_QUIT_TOKEN"; return 0 ;;
+      *) printf 'Please answer yes or no.\n' >&2 ;;
+    esac
+  done
+}
+
+wizard_check_nav() {
+  local value="$1"
+  case "$value" in
+    "$NAV_BACK_TOKEN") return 10 ;;
+    "$NAV_QUIT_TOKEN") return 20 ;;
+  esac
+  return 0
+}
+
+yes_no_word() {
+  (( ${1:-0} )) && printf 'yes' || printf 'no'
+}
+
+preview_qualified_name() {
+  local name="$1"
+  if (( USE_FQDN_NAMES )) && [[ -n "$name" && "$name" != *"@"* && "$name" != *\\* && -n "$DOMAIN" ]]; then
+    printf '%s@%s' "$name" "$DOMAIN"
+  else
+    printf '%s' "$name"
+  fi
+}
+
+preview_test_user() {
+  local user="$TEST_USER"
+  if [[ -z "$user" && "$ID_MAPPING_MODE" == "sid" && -n "$JOIN_USER" ]]; then
+    user="${JOIN_USER%%@*}"
+    user="${user##*\\}"
+  fi
+  preview_qualified_name "$user"
 }
 
 show_banner() {
@@ -661,54 +762,367 @@ show_banner() {
 BANNER
 }
 
-interactive_wizard() {
-  show_banner
-  echo "This wizard will check DNS/time, install dependencies, join AD, configure SSSD/PAM/NSS, and test login lookup."
-  echo
-  DOMAIN="$(ask_text "AD DNS domain" "${DOMAIN:-}")"
-  DOMAIN="$(lower "${DOMAIN%.}")"
-  local realm_default="${REALM:-$DOMAIN}"
-  REALM="$(ask_text "Kerberos realm" "$realm_default")"
-  REALM="$(upper "${REALM%.}")"
-  JOIN_USER="$(ask_text "AD join account" "${JOIN_USER:-Administrator}")"
-  JOIN_PASSWORD="$(ask_secret "Password for ${JOIN_USER}")"
-  COMPUTER_OU="$(ask_text "Computer OU DN; blank for AD default" "$COMPUTER_OU")"
-  HOSTNAME_TARGET="$(ask_text "Set hostname/FQDN before join; blank to keep current" "$HOSTNAME_TARGET")"
-  COMPUTER_NAME="$(ask_text "AD computer name" "${COMPUTER_NAME:-$(hostname -s 2>/dev/null || hostname)}")"
-  DNS_SERVERS="$(ask_text "AD DNS server IPs comma-separated; blank to only check current DNS" "$DNS_SERVERS")"
-  if confirm "Apply DNS configuration changes automatically?" "y"; then CONFIGURE_DNS=1; else CONFIGURE_DNS=0; fi
-  if confirm "Restrict login to one AD group?" "n"; then
-    ACCESS_GROUP="$(ask_text "AD group allowed to log in" "$ACCESS_GROUP")"
-    [[ -n "$ACCESS_GROUP" ]] && PERMIT_ALL=0 || PERMIT_ALL=1
+wizard_section_header() {
+  local number="$1" title="$2"
+  printf '\n%sSection %s/7: %s%s\n' "$BOLD" "$number" "$title" "$RESET"
+  printf '%s\n' "----------------------------------------------------------"
+}
+
+wizard_section_identity() {
+  local value realm_default
+  wizard_section_header 1 "AD domain and join credentials"
+
+  value="$(ask_text_nav "AD DNS domain" "${DOMAIN:-}")"
+  wizard_check_nav "$value" || return $?
+  DOMAIN="$(lower "${value%.}")"
+
+  realm_default="${REALM:-$DOMAIN}"
+  value="$(ask_text_nav "Kerberos realm" "$realm_default")"
+  wizard_check_nav "$value" || return $?
+  REALM="$(upper "${value%.}")"
+
+  value="$(ask_text_nav "AD join account" "${JOIN_USER:-Administrator}")"
+  wizard_check_nav "$value" || return $?
+  JOIN_USER="$value"
+
+  value="$(ask_secret_nav "Password for ${JOIN_USER}")"
+  wizard_check_nav "$value" || return $?
+  JOIN_PASSWORD="$value"
+}
+
+wizard_section_host_dns() {
+  local value answer
+  wizard_section_header 2 "Host identity and DNS"
+
+  value="$(ask_text_nav "Computer OU DN; blank for AD default" "$COMPUTER_OU")"
+  wizard_check_nav "$value" || return $?
+  COMPUTER_OU="$value"
+
+  value="$(ask_text_nav "Set hostname/FQDN before join; blank to keep current" "$HOSTNAME_TARGET")"
+  wizard_check_nav "$value" || return $?
+  HOSTNAME_TARGET="$value"
+
+  value="$(ask_text_nav "AD computer name" "${COMPUTER_NAME:-$(hostname -s 2>/dev/null || hostname)}")"
+  wizard_check_nav "$value" || return $?
+  COMPUTER_NAME="$value"
+
+  value="$(ask_text_nav "AD DNS server IPs comma-separated; blank to only check current DNS" "$DNS_SERVERS")"
+  wizard_check_nav "$value" || return $?
+  DNS_SERVERS="$value"
+
+  local dns_default
+  if (( WIZARD_DNS_DECIDED )); then
+    dns_default="$( (( CONFIGURE_DNS )) && printf y || printf n )"
+  else
+    dns_default="y"
+  fi
+  answer="$(confirm_nav "Apply DNS configuration changes automatically?" "$dns_default")"
+  wizard_check_nav "$answer" || return $?
+  CONFIGURE_DNS="$answer"
+  WIZARD_DNS_DECIDED=1
+}
+
+wizard_section_access() {
+  local value answer restrict_default
+  wizard_section_header 3 "Login access and account naming"
+
+  if (( PERMIT_ALL )); then restrict_default="n"; else restrict_default="y"; fi
+  answer="$(confirm_nav "Restrict login to one AD group?" "$restrict_default")"
+  wizard_check_nav "$answer" || return $?
+  if [[ "$answer" == "1" ]]; then
+    PERMIT_ALL=0
+    value="$(ask_text_nav "AD group allowed to log in" "$ACCESS_GROUP")"
+    wizard_check_nav "$value" || return $?
+    ACCESS_GROUP="$value"
+    [[ -n "$ACCESS_GROUP" ]] || PERMIT_ALL=1
   else
     PERMIT_ALL=1
     ACCESS_GROUP=""
   fi
-  if confirm "Enable automatic home directory creation?" "y"; then CREATE_HOME_DIRS=1; else CREATE_HOME_DIRS=0; fi
-  if confirm "Use user@domain login names instead of short names?" "y"; then USE_FQDN_NAMES=1; else USE_FQDN_NAMES=0; fi
-  if confirm "Use uidNumber/gidNumber stored in AD instead of SID-derived IDs?" "n"; then
+
+  answer="$(confirm_nav "Enable automatic home directory creation?" "$( (( CREATE_HOME_DIRS )) && printf y || printf n )")"
+  wizard_check_nav "$answer" || return $?
+  CREATE_HOME_DIRS="$answer"
+
+  answer="$(confirm_nav "Use user@domain login names instead of short names?" "$( (( USE_FQDN_NAMES )) && printf y || printf n )")"
+  wizard_check_nav "$answer" || return $?
+  USE_FQDN_NAMES="$answer"
+}
+
+wizard_section_id_mapping() {
+  local value answer mapping_default
+  wizard_section_header 4 "UID/GID mapping"
+
+  [[ "$ID_MAPPING_MODE" == "ad" ]] && mapping_default="y" || mapping_default="n"
+  answer="$(confirm_nav "Use uidNumber/gidNumber stored in AD instead of SID-derived IDs?" "$mapping_default")"
+  wizard_check_nav "$answer" || return $?
+
+  if [[ "$answer" == "1" ]]; then
     ID_MAPPING_MODE="ad"
-    TEST_USER="$(ask_text "AD user with uidNumber/gidNumber to validate after join" "$TEST_USER")"
-    EXPECT_UID="$(ask_text "Expected UID for test user; blank to only require a numeric AD UID" "$EXPECT_UID")"
-    EXPECT_GID="$(ask_text "Expected primary GID for test user; blank to only require a resolvable AD group GID" "$EXPECT_GID")"
+    value="$(ask_text_nav "AD user with uidNumber/gidNumber to validate after join" "$TEST_USER")"
+    wizard_check_nav "$value" || return $?
+    TEST_USER="$value"
+
+    value="$(ask_text_nav "Expected UID for test user; blank to only require a numeric AD UID" "$EXPECT_UID")"
+    wizard_check_nav "$value" || return $?
+    EXPECT_UID="$value"
+
+    value="$(ask_text_nav "Expected primary GID for test user; blank to only require a resolvable AD group GID" "$EXPECT_GID")"
+    wizard_check_nav "$value" || return $?
+    EXPECT_GID="$value"
   else
     ID_MAPPING_MODE="sid"
+    EXPECT_UID=""
+    EXPECT_GID=""
   fi
-  if confirm "Configure OpenSSH for AD login and Kerberos GSSAPI SSO?" "y"; then
-    CONFIGURE_SSH=1
-    if confirm "Enable SSH password authentication for initial AD login testing?" "y"; then SSH_PASSWORD_AUTH=1; else SSH_PASSWORD_AUTH=0; fi
+}
+
+wizard_section_ssh() {
+  local answer
+  wizard_section_header 5 "OpenSSH and Kerberos SSO"
+
+  local ssh_default
+  if (( WIZARD_SSH_DECIDED )); then
+    ssh_default="$( (( CONFIGURE_SSH )) && printf y || printf n )"
   else
-    CONFIGURE_SSH=0
+    ssh_default="y"
   fi
-  if confirm "Create sudoers rule for an AD group?" "y"; then
-    SUDO_GROUP="$(ask_text "AD sudo group" "${SUDO_GROUP:-Linux-Sudo-Admins}")"
+  answer="$(confirm_nav "Configure OpenSSH for AD login and Kerberos GSSAPI SSO?" "$ssh_default")"
+  wizard_check_nav "$answer" || return $?
+  CONFIGURE_SSH="$answer"
+  WIZARD_SSH_DECIDED=1
+
+  if (( CONFIGURE_SSH )); then
+    answer="$(confirm_nav "Enable SSH password authentication for initial AD login testing?" "$( (( SSH_PASSWORD_AUTH )) && printf y || printf n )")"
+    wizard_check_nav "$answer" || return $?
+    SSH_PASSWORD_AUTH="$answer"
+  fi
+}
+
+wizard_section_sudo() {
+  local value answer sudo_default
+  wizard_section_header 6 "Sudo access"
+
+  if (( WIZARD_SUDO_DECIDED )); then
+    [[ -n "$SUDO_GROUP" ]] && sudo_default="y" || sudo_default="n"
+  else
+    sudo_default="y"
+  fi
+  answer="$(confirm_nav "Create sudoers rule for an AD group?" "$sudo_default")"
+  wizard_check_nav "$answer" || return $?
+  if [[ "$answer" == "1" ]]; then
+    value="$(ask_text_nav "AD sudo group" "${SUDO_GROUP:-Linux-Sudo-Admins}")"
+    wizard_check_nav "$value" || return $?
+    SUDO_GROUP="$value"
   else
     SUDO_GROUP=""
   fi
-  METHOD="$(ask_text "Join method: realmd, adcli, or auto" "${METHOD:-realmd}")"
-  if confirm "Install missing dependencies?" "y"; then INSTALL_DEPS=1; else INSTALL_DEPS=0; fi
-  if confirm "Prompt/perform reboot if recommended?" "y"; then NO_REBOOT=0; else NO_REBOOT=1; fi
-  normalize_inputs
+  WIZARD_SUDO_DECIDED=1
+}
+
+wizard_section_execution() {
+  local value answer
+  wizard_section_header 7 "Join behavior"
+
+  value="$(ask_text_nav "Join method: realmd, adcli, or auto" "${METHOD:-realmd}")"
+  wizard_check_nav "$value" || return $?
+  METHOD="$(lower "$value")"
+
+  answer="$(confirm_nav "Install missing dependencies?" "$( (( INSTALL_DEPS )) && printf y || printf n )")"
+  wizard_check_nav "$answer" || return $?
+  INSTALL_DEPS="$answer"
+
+  answer="$(confirm_nav "Prompt/perform reboot if recommended?" "$( (( NO_REBOOT )) && printf n || printf y )")"
+  wizard_check_nav "$answer" || return $?
+  if [[ "$answer" == "1" ]]; then NO_REBOOT=0; else NO_REBOOT=1; fi
+}
+
+run_wizard_section() {
+  case "$1" in
+    1) wizard_section_identity ;;
+    2) wizard_section_host_dns ;;
+    3) wizard_section_access ;;
+    4) wizard_section_id_mapping ;;
+    5) wizard_section_ssh ;;
+    6) wizard_section_sudo ;;
+    7) wizard_section_execution ;;
+    *) return 0 ;;
+  esac
+}
+
+show_configuration_review() {
+  local fqdn_now fqdn_after computer_preview access_preview sudo_preview test_preview password_state mapping_text
+  fqdn_now="$(hostname -f 2>/dev/null || hostname 2>/dev/null || true)"
+  fqdn_after="${HOSTNAME_TARGET:-$fqdn_now}"
+  computer_preview="${COMPUTER_NAME:-$(hostname -s 2>/dev/null || hostname)}"
+  access_preview="$(preview_qualified_name "$ACCESS_GROUP")"
+  sudo_preview="$(preview_qualified_name "$SUDO_GROUP")"
+  test_preview="$(preview_test_user)"
+  [[ -n "$JOIN_PASSWORD" ]] && password_state="set (hidden)" || password_state="NOT SET"
+  if [[ "$ID_MAPPING_MODE" == "ad" ]]; then
+    mapping_text="AD uidNumber/gidNumber (ldap_id_mapping=False)"
+  else
+    mapping_text="SID-derived IDs (ldap_id_mapping=True)"
+  fi
+
+  printf '\n%sFinal configuration review%s\n' "$BOLD" "$RESET"
+  printf '%s\n' "=========================================================="
+  printf '%-30s %s\n' "AD DNS domain:" "${DOMAIN:-[not set]}"
+  printf '%-30s %s\n' "Kerberos realm:" "${REALM:-[not set]}"
+  printf '%-30s %s\n' "Join account:" "${JOIN_USER:-[not set]}"
+  printf '%-30s %s\n' "Join password:" "$password_state"
+  printf '%-30s %s\n' "Computer OU:" "${COMPUTER_OU:-AD default container}"
+  printf '%-30s %s\n' "Current host FQDN:" "${fqdn_now:-unknown}"
+  printf '%-30s %s\n' "FQDN after selection:" "${fqdn_after:-unknown}"
+  printf '%-30s %s\n' "AD computer name:" "$computer_preview"
+  printf '%-30s %s\n' "AD DNS servers:" "${DNS_SERVERS:-current resolver only}"
+  printf '%-30s %s\n' "Apply DNS changes:" "$(yes_no_word "$CONFIGURE_DNS")"
+  printf '%-30s %s\n' "NTP servers:" "${NTP_SERVERS:-not explicitly configured}"
+  printf '%-30s %s\n' "Apply NTP changes:" "$(yes_no_word "$CONFIGURE_NTP")"
+  printf '%-30s %s\n' "Login policy:" "$( (( PERMIT_ALL )) && printf 'permit all AD users' || printf 'restrict to one AD group' )"
+  printf '%-30s %s\n' "Allowed login group:" "${access_preview:-[not configured]}"
+  printf '%-30s %s\n' "Create home directories:" "$(yes_no_word "$CREATE_HOME_DIRS")"
+  printf '%-30s %s\n' "Fully-qualified login names:" "$(yes_no_word "$USE_FQDN_NAMES")"
+  printf '%-30s %s\n' "ID mapping:" "$mapping_text"
+  printf '%-30s %s\n' "Validation user:" "${test_preview:-[not set]}"
+  printf '%-30s %s\n' "Expected UID:" "${EXPECT_UID:-any numeric AD uidNumber}"
+  printf '%-30s %s\n' "Expected primary GID:" "${EXPECT_GID:-any resolvable AD gidNumber}"
+  printf '%-30s %s\n' "Configure OpenSSH/GSSAPI:" "$(yes_no_word "$CONFIGURE_SSH")"
+  printf '%-30s %s\n' "SSH password auth:" "$( (( CONFIGURE_SSH )) && yes_no_word "$SSH_PASSWORD_AUTH" || printf 'not changed' )"
+  printf '%-30s %s\n' "AD sudo group:" "${sudo_preview:-[not configured]}"
+  printf '%-30s %s\n' "Join method:" "${METHOD:-realmd}"
+  printf '%-30s %s\n' "Install dependencies:" "$(yes_no_word "$INSTALL_DEPS")"
+  printf '%-30s %s\n' "Allow reboot prompt/action:" "$( (( NO_REBOOT )) && printf no || printf yes )"
+  printf '%-30s %s\n' "Dynamic DNS updates:" "$(yes_no_word "$DYN_DNS")"
+  printf '%-30s %s\n' "Dry run:" "$(yes_no_word "$DRY_RUN")"
+  printf '%-30s %s\n' "Force past preflight failures:" "$(yes_no_word "$FORCE")"
+  printf '%s\n' "=========================================================="
+}
+
+review_configuration_valid() {
+  local problems=0
+  printf '\n'
+  if [[ -z "$DOMAIN" ]]; then printf '%s\n' "[REQUIRED] AD DNS domain is empty." >&2; problems=$((problems+1)); fi
+  if [[ -z "$REALM" ]]; then printf '%s\n' "[REQUIRED] Kerberos realm is empty." >&2; problems=$((problems+1)); fi
+  if [[ -z "$JOIN_USER" ]]; then printf '%s\n' "[REQUIRED] AD join account is empty." >&2; problems=$((problems+1)); fi
+  if [[ -z "$JOIN_PASSWORD" && $DRY_RUN -eq 0 ]]; then printf '%s\n' "[REQUIRED] AD join password is empty." >&2; problems=$((problems+1)); fi
+  if [[ "$ID_MAPPING_MODE" == "ad" && -z "$TEST_USER" ]]; then
+    printf '%s\n' "[REQUIRED] AD POSIX-ID mode needs a validation user with uidNumber/gidNumber." >&2
+    problems=$((problems+1))
+  fi
+  if (( PERMIT_ALL == 0 )) && [[ -z "$ACCESS_GROUP" ]]; then
+    printf '%s\n' "[REQUIRED] Restricted-login mode needs an AD access group." >&2
+    problems=$((problems+1))
+  fi
+  case "$METHOD" in
+    realmd|adcli|auto) ;;
+    *) printf '%s\n' "[REQUIRED] Join method must be realmd, adcli, or auto." >&2; problems=$((problems+1)) ;;
+  esac
+  (( problems == 0 ))
+}
+
+edit_settings_menu() {
+  local choice rc
+  while true; do
+    cat <<'MENU'
+
+Edit which settings section?
+  1) AD domain and join credentials
+  2) Host identity and DNS
+  3) Login access and account naming
+  4) UID/GID mapping
+  5) OpenSSH and Kerberos SSO
+  6) Sudo access
+  7) Join behavior
+  R) Return to final review
+  Q) Quit
+MENU
+    read -e -r -p "Selection [R]: " choice || true
+    case "$choice" in
+      "$NAV_BACK_TOKEN") return 0 ;;
+      "$NAV_QUIT_TOKEN") die "Stopped by user from final settings review." ;;
+    esac
+    choice="${choice:-R}"
+    case "${choice,,}" in
+      1|2|3|4|5|6|7)
+        set +e
+        run_wizard_section "$choice"
+        rc=$?
+        set -e
+        case "$rc" in
+          0|10) return 0 ;;
+          20) die "Stopped by user from final settings review." ;;
+          *) return "$rc" ;;
+        esac
+        ;;
+      r|review|back|b) return 0 ;;
+      q|quit|exit) die "Stopped by user from final settings review." ;;
+      *) printf 'Choose 1-7, R, or Q.\n' >&2 ;;
+    esac
+  done
+}
+
+final_confirmation_gate() {
+  local action
+  while true; do
+    show_configuration_review
+    printf '\n%sNo AD join/package/DNS/SSSD changes have been applied by the workflow yet.%s\n' "$BOLD" "$RESET"
+    read -e -r -p "Continue with these settings? [C]ontinue / [E]dit / [B]ack / [Q]uit [C]: " action || true
+    case "$action" in
+      "$NAV_BACK_TOKEN") return 10 ;;
+      "$NAV_QUIT_TOKEN") die "Stopped by user at final configuration gate. No join was attempted." ;;
+    esac
+    action="${action:-C}"
+    case "${action,,}" in
+      c|continue|yes|y)
+        if review_configuration_valid; then
+          ok "Final configuration approved. Continuing to environment assessment and preflight."
+          return 0
+        fi
+        printf '\nConfiguration has required fields missing or invalid. Choose Edit to correct them.\n' >&2
+        ;;
+      e|edit) edit_settings_menu ;;
+      b|back) return 10 ;;
+      q|quit|exit|n|no) die "Stopped by user at final configuration gate. No join was attempted." ;;
+      *) printf 'Choose Continue, Edit, Back, or Quit.\n' >&2 ;;
+    esac
+  done
+}
+
+interactive_wizard() {
+  local section=1 rc
+  show_banner
+  echo "This wizard will check DNS/time, install dependencies, join AD, configure SSSD/PAM/NSS, and test login lookup."
+  printf '\n'
+  wizard_nav_hint
+  printf '\n'
+  wizard_navigation_enable
+  trap 'wizard_navigation_restore' EXIT
+
+  while true; do
+    while (( section <= 7 )); do
+      set +e
+      run_wizard_section "$section"
+      rc=$?
+      set -e
+      case "$rc" in
+        0) section=$((section+1)) ;;
+        10) (( section > 1 )) && section=$((section-1)) || section=1 ;;
+        20) die "Stopped by user during interactive configuration. No join was attempted." ;;
+        *) die "Wizard section ${section} returned unexpected status ${rc}." ;;
+      esac
+    done
+
+    set +e
+    final_confirmation_gate
+    rc=$?
+    set -e
+    case "$rc" in
+      0) break ;;
+      10) section=7 ;;
+      *) die "Final confirmation gate returned unexpected status ${rc}." ;;
+    esac
+  done
 }
 
 detect_os() {
@@ -743,17 +1157,20 @@ pkg_install() {
   case "$PKG_MANAGER" in
     apt)
       local pkgs=(realmd sssd sssd-tools sssd-ad adcli krb5-user libnss-sss libpam-sss libpam-mkhomedir packagekit samba-common-bin chrony dnsutils)
+      [[ -n "$SUDO_GROUP" ]] && pkgs+=(sudo)
       (( CONFIGURE_SSH )) && pkgs+=(openssh-server)
       run_cmd apt-get update
       run_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}"
       ;;
     dnf|yum)
       local pkgs=(realmd sssd sssd-tools adcli samba-common-tools krb5-workstation oddjob oddjob-mkhomedir chrony bind-utils)
+      [[ -n "$SUDO_GROUP" ]] && pkgs+=(sudo)
       (( CONFIGURE_SSH )) && pkgs+=(openssh-server)
       run_cmd "$PKG_MANAGER" install -y "${pkgs[@]}"
       ;;
     pacman)
       local pkgs=(sssd adcli samba krb5 bind chrony openldap cyrus-sasl-gssapi)
+      [[ -n "$SUDO_GROUP" ]] && pkgs+=(sudo)
       (( CONFIGURE_SSH )) && pkgs+=(openssh)
       run_cmd pacman -Sy --noconfirm --needed "${pkgs[@]}"
       if ! command_exists realm; then
@@ -1725,6 +2142,8 @@ configure_sudoers() {
     return 0
   fi
 
+  command_exists visudo || die "visudo is not installed. Install sudo or rerun without --no-install."
+
   validate_group_resolution "Sudo" "$SUDO_GROUP" || {
     (( FORCE )) || die "Refusing to create sudoers rule for unresolved group: $SUDO_GROUP"
   }
@@ -1736,9 +2155,7 @@ configure_sudoers() {
   printf '%s ALL=(ALL:ALL) ALL\n' "$quoted_group" > "$f"
   chown root:root "$f"
   chmod 0440 "$f"
-  if command_exists visudo; then
-    visudo -cf "$f" || { rm -f "$f"; die "sudoers syntax failed for $f; removed it."; }
-  fi
+  visudo -cf "$f" || { rm -f "$f"; die "sudoers syntax failed for $f; removed it."; }
   ok "Created sudoers rule: $f"
 }
 
@@ -1869,8 +2286,8 @@ join_domain() {
   configure_realm_access
   clear_sssd_identity_cache_if_needed
   restart_services
-  validate_identity_and_access
   configure_sudoers
+  validate_identity_and_access
   configure_ssh_server
 }
 verify_join() {
@@ -2048,7 +2465,6 @@ SUMMARY
 main() {
   parse_args "$@"
   load_password
-  normalize_inputs
   need_root
   init_log
   detect_os
@@ -2056,6 +2472,7 @@ main() {
   if (( AUTO == 0 )); then
     interactive_wizard
   else
+    normalize_inputs
     [[ -n "$DOMAIN" ]] || die "--auto requires --domain"
     [[ -n "$JOIN_USER" ]] || die "--auto requires --user"
     [[ -n "$JOIN_PASSWORD" || $DRY_RUN -eq 1 ]] || die "--auto requires password via --password-env, --password-file, --password-stdin, or --password"
