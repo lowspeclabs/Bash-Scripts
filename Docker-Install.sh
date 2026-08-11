@@ -84,9 +84,9 @@ if [[ $create_user =~ ^[Yy]$ ]]; then
         echo -e "${YELLOW}User $username already exists. Adding to docker group...${NC}"
         usermod -aG docker "$username"
     else
-        # Create user with home directory
-        echo -e "${YELLOW}Creating user $username...${NC}"
-        useradd -m -s /bin/bash "$username"
+        # Create user with home directory and add to docker group
+        echo -e "${YELLOW}Creating user $username and adding to docker group...${NC}"
+        useradd -m -s /bin/bash -G docker "$username"
         
         # Prompt for shell selection
         echo -e "\nAvailable shells:"
@@ -129,11 +129,7 @@ if [[ $create_user =~ ^[Yy]$ ]]; then
         echo -e "\n${YELLOW}Set password for user $username:${NC}"
         passwd "$username"
         
-        # Add user to docker group
-        echo -e "${YELLOW}Adding $username to docker group...${NC}"
-        usermod -aG docker "$username"
-        
-        echo -e "${GREEN}User $username created and added to docker group!${NC}"
+        echo -e "${GREEN}User $username created and added to the docker group!${NC}"
     fi
 else
     echo -e "${YELLOW}Skipping user creation.${NC}"
